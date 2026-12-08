@@ -33,6 +33,16 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     if data.get("status") in (None, ""):
         raise ValueError("status不能为空")
     data["gram_mm"] = float(data["gram_mm"])
+    # 门闩（甲路径）：均匀未过禁开动平衡写口——主行与挂靠边同事务同拒
+    from services import unifys_svc
+    from services.rules import balance_write_blockers
+    uni = unifys_svc.latest_for_batch(str(data["batch_no"]))
+    blockers = balance_write_blockers(uni)
+    if blockers:
+        reason = blockers[0]
+        if uni:
+            unifys_svc.record_rejection(int(uni["id"]), reason, actor)
+        raise ValueError(reason)
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or data.get("actor") or "system"
@@ -44,13 +54,29 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
             "INSERT INTO balance_recheck (" + ", ".join(cols) + ") VALUES (" + ph + ")",
             values,
         )
+        # 双写对账：主行与均匀挂靠边同一事务落库，边翻过关档
+        conn.execute(
+            "INSERT INTO uni_balance_edge(uni_no, bal_no, batch_no, edge_state, actor, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (uni["uni_no"], data["bal_no"], data["batch_no"], "过关", data["actor"], now_iso(), now_iso()),
+        )
         conn.commit()
         item_id = int(cur.lastrowid)
-    audit("balance_recheck", item_id, "create", "动平衡复检写入", actor)
+    audit("balance_recheck", item_id, "create", "动平衡复检写入（含均匀挂靠边双写）", actor)
     item = get_item(item_id)
     if not item:
         raise ValueError("写入后读取失败")
     return item
+
+
+def official_set_for_batch(batch_no: str) -> list[dict[str, Any]]:
+    """正式动平衡台账（签发候审窗只读此集合；影子票永远不计入）。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM balance_recheck WHERE batch_no=? ORDER BY id",
+            (batch_no,),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:

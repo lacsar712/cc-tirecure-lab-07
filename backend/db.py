@@ -8,6 +8,15 @@ from pathlib import Path
 DATA = Path(os.environ.get("TIRECURE_DATA") or "/data")
 DB_PATH = DATA / "tirecure.sqlite3"
 
+
+def _data_dir() -> Path:
+    """库表写口的数据目录按环境变量动态解析，保证一会一库、账实同源可核。"""
+    return Path(os.environ.get("TIRECURE_DATA") or "/data")
+
+
+def _db_path() -> Path:
+    return _data_dir() / "tirecure.sqlite3"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS green_tire(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,6 +112,31 @@ CREATE TABLE IF NOT EXISTS users(
   password TEXT NOT NULL,
   role TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS uni_balance_edge(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uni_no TEXT NOT NULL,
+  bal_no TEXT NOT NULL,
+  batch_no TEXT NOT NULL,
+  edge_state TEXT NOT NULL,
+  actor TEXT,
+  created_at TEXT,
+  updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS balance_shadow_ticket(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  intent_no TEXT NOT NULL,
+  ticket_no TEXT NOT NULL,
+  uni_no TEXT NOT NULL,
+  batch_no TEXT NOT NULL,
+  gram_mm REAL,
+  track TEXT NOT NULL,
+  intent_state TEXT NOT NULL,
+  actor TEXT,
+  created_at TEXT,
+  updated_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_shadow_active
+  ON balance_shadow_ticket(batch_no, track) WHERE intent_state='候审';
 CREATE TABLE IF NOT EXISTS audit_log(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   table_name TEXT, row_id INTEGER, action TEXT, detail TEXT, actor TEXT, created_at TEXT
@@ -115,9 +149,14 @@ def now_iso() -> str:
 
 
 def connect() -> sqlite3.Connection:
-    DATA.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    d = _data_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(_db_path(), timeout=15)
     conn.row_factory = sqlite3.Row
+    # WAL + NORMAL：写提交不强制 fsync，争用靠唯一索引与 busy_timeout 兜底
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=15000")
     return conn
 
 

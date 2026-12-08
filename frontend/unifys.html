@@ -32,6 +32,16 @@
       </form>
     </section>
     <section class="card">
+      <h2>均匀复检（未过禁开动平衡写口）</h2>
+      <div class="row" data-write-only>
+        <label>uni_no<input id="recheck-uni" placeholder="UNI_-06" /></label>
+        <label>gram_mm<input id="recheck-gram" type="number" step="any" placeholder="可选" /></label>
+        <button type="button" id="btn-recheck">复检（影子票）</button>
+        <button type="button" id="btn-promote">升正</button>
+      </div>
+      <div id="shadow-box" class="muted" style="margin-top:10px">加载中…</div>
+    </section>
+    <section class="card">
       <h2>工序汇总</h2>
       <pre id="summary-box" class="mono"></pre>
     </section>

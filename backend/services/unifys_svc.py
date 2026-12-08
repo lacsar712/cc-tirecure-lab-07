@@ -82,6 +82,166 @@ def search_keyword(kw: str) -> list[dict[str, Any]]:
     return [r for r in rows if kw in "|".join(str(v) for v in r.values())]
 
 
+# ---------------------------------------------------------------------------
+# 门闩与复检（乙路径）：均匀未过禁开动平衡写口；复检意图走凭证旁路影子票。
+# ---------------------------------------------------------------------------
+
+REJECT_TAG = "[拒]"
+
+
+def latest_for_batch(batch_no: str) -> dict[str, Any] | None:
+    with connect() as conn:
+        r = conn.execute(
+            "SELECT * FROM uniformity_check WHERE batch_no=? ORDER BY id DESC LIMIT 1",
+            (batch_no,),
+        ).fetchone()
+    return dict(r) if r else None
+
+
+def get_by_uni_no(uni_no: str) -> dict[str, Any] | None:
+    with connect() as conn:
+        r = conn.execute(
+            "SELECT * FROM uniformity_check WHERE uni_no=? ORDER BY id DESC LIMIT 1",
+            (uni_no,),
+        ).fetchone()
+    return dict(r) if r else None
+
+
+def edges_for_batch(batch_no: str) -> list[dict[str, Any]]:
+    """均匀↔动平衡挂靠边（跨表联查双写对账的边表）。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM uni_balance_edge WHERE batch_no=? ORDER BY id",
+            (batch_no,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def record_rejection(uni_id: int, reason: str, actor: str) -> None:
+    """拒因落均匀详情：只追加 note 与审计，绝不清未过态。"""
+    old = get_item(uni_id)
+    if not old:
+        return
+    note = str(old.get("note") or "")
+    new_note = (note + " " if note else "") + REJECT_TAG + reason
+    with connect() as conn:
+        conn.execute(
+            "UPDATE uniformity_check SET note=?, updated_at=? WHERE id=?",
+            (new_note, now_iso(), uni_id),
+        )
+        conn.commit()
+    audit("uniformity_check", uni_id, "reject", reason, actor)
+
+
+def recheck_intent(uni_no: str, actor: str, gram_mm: Any = None) -> dict[str, Any]:
+    """复检意图：均匀未过时进凭证旁路表，双写两轨影子动平衡票；正式台账零改。
+
+    同胎双复检只一路：候审唯一部分索引兜底，并发抢写必有一方 IntegrityError。
+    """
+    import sqlite3
+
+    from services.rules import SHADOW_TRACKS, uniformity_passed
+
+    uni = get_by_uni_no(uni_no)
+    if not uni:
+        raise ValueError(f"均匀记录不存在: {uni_no}")
+    if uniformity_passed(uni):
+        raise ValueError(f"均匀已过无需复检: {uni_no}")
+    intent_no = "INT-" + str(uni["uni_no"])
+    gm = None if gram_mm in (None, "") else float(gram_mm)
+    ts = now_iso()
+    with connect() as conn:
+        try:
+            for track in SHADOW_TRACKS:
+                conn.execute(
+                    "INSERT INTO balance_shadow_ticket("
+                    "intent_no, ticket_no, uni_no, batch_no, gram_mm, track, intent_state, actor, created_at, updated_at"
+                    ") VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        intent_no,
+                        f"{intent_no}-{track}",
+                        uni["uni_no"],
+                        uni["batch_no"],
+                        gm,
+                        track,
+                        "候审",
+                        actor or "system",
+                        ts,
+                        ts,
+                    ),
+                )
+            conn.commit()
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            raise ValueError(f"同胎复检已在途：同胎双复检只一路（{uni['batch_no']}）")
+    audit("balance_shadow_ticket", 0, "recheck", f"复检意图{intent_no}双写两轨候审", actor)
+    return {
+        "intent_no": intent_no,
+        "uni_no": uni["uni_no"],
+        "batch_no": uni["batch_no"],
+        "state": "候审",
+        "tracks": list(SHADOW_TRACKS),
+        "gram_mm": gm,
+    }
+
+
+def promote_intent(uni_no: str, actor: str) -> dict[str, Any]:
+    """升正：均匀已过关才把候审影子票转正——同事务写正式主行+挂靠边并翻票档。"""
+    from services.rules import uniformity_passed
+
+    uni = get_by_uni_no(uni_no)
+    if not uni:
+        raise ValueError(f"均匀记录不存在: {uni_no}")
+    if not uniformity_passed(uni):
+        raise ValueError(f"均匀未过禁止升正：{uni_no}当前态={uni.get('status')}，未过复检沉只读归档")
+    ts = now_iso()
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM balance_shadow_ticket WHERE uni_no=? AND intent_state='候审' ORDER BY id",
+            (uni["uni_no"],),
+        ).fetchall()
+        if not rows:
+            raise ValueError(f"无候审复检意图: {uni_no}")
+        intent_no = rows[0]["intent_no"]
+        gms = [r["gram_mm"] for r in rows if r["gram_mm"] is not None]
+        gm = float(gms[0]) if gms else 0.0
+        bal_no = "BAL-" + str(uni["uni_no"])
+        conn.execute(
+            "INSERT INTO balance_recheck(bal_no, batch_no, gram_mm, status, note, actor, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (bal_no, uni["batch_no"], gm, "已完成", f"复检升正:{intent_no}", actor or "system", ts, ts),
+        )
+        conn.execute(
+            "INSERT INTO uni_balance_edge(uni_no, bal_no, batch_no, edge_state, actor, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (uni["uni_no"], bal_no, uni["batch_no"], "过关", actor or "system", ts, ts),
+        )
+        conn.execute(
+            "UPDATE balance_shadow_ticket SET intent_state='升正', updated_at=? WHERE intent_no=?",
+            (ts, intent_no),
+        )
+        conn.commit()
+    audit("balance_shadow_ticket", 0, "promote", f"{intent_no}升正为{bal_no}，挂靠边翻过关档", actor)
+    return {
+        "intent_no": intent_no,
+        "uni_no": uni["uni_no"],
+        "batch_no": uni["batch_no"],
+        "bal_no": bal_no,
+        "state": "升正",
+        "gram_mm": gm,
+    }
+
+
+def list_shadows(limit: int = 200) -> list[dict[str, Any]]:
+    """凭证旁路影子票只读归档：未过复检沉此处，永不可冒充可签读轨。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM balance_shadow_ticket ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def summarize() -> dict[str, Any]:
     rows = list_items(500)
     by: dict[str, int] = {}

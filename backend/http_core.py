@@ -129,6 +129,39 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             return json_bytes({"error": "未登录"}, 401) + (None, None, None)
         return json_bytes(gate.board()) + (None, None, None)
 
+    # 均匀复检（乙路径）：凭证旁路影子票写口 / 升正 / 只读归档
+    if path == "/api/unifys/recheck" and method == "POST":
+        try:
+            u = require_write(req)
+        except PermissionError as e:
+            return json_bytes({"error": str(e)}, 403) + (None, None, None)
+        from services import unifys_svc
+        try:
+            intent = unifys_svc.recheck_intent(
+                str((body or {}).get("uni_no") or ""), u["username"], (body or {}).get("gram_mm")
+            )
+        except ValueError as e:
+            return json_bytes({"error": str(e)}, 400) + (None, None, None)
+        return json_bytes({"intent": intent}) + (None, None, None)
+    if path == "/api/unifys/promote" and method == "POST":
+        try:
+            u = require_write(req)
+        except PermissionError as e:
+            return json_bytes({"error": str(e)}, 403) + (None, None, None)
+        from services import unifys_svc
+        try:
+            out = unifys_svc.promote_intent(str((body or {}).get("uni_no") or ""), u["username"])
+        except ValueError as e:
+            return json_bytes({"error": str(e)}, 400) + (None, None, None)
+        return json_bytes({"promoted": out}) + (None, None, None)
+    if path == "/api/unifys/shadows" and method == "GET":
+        try:
+            require_login(req)
+        except PermissionError:
+            return json_bytes({"error": "未登录"}, 401) + (None, None, None)
+        from services import unifys_svc
+        return json_bytes({"items": unifys_svc.list_shadows()}) + (None, None, None)
+
     from services import API_MAP
     for slug, modname in API_MAP.items():
         base = f"/api/{slug}"

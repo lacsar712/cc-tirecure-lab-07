@@ -58,6 +58,14 @@ window.TC = {
       `<div class="chip ${c.ok ? "ok" : "warn"}">${c.title}: ${c.ok ? "可继续" : "阻断"}</div> <span class="muted">${c.detail}</span><br/>`
     ).join("");
   },
+  async loadReadiness(boxId, ref) {
+    const box = document.getElementById(boxId || "readiness-box");
+    if (!box) return;
+    try {
+      const out = await this.get("/api/gate/snapshot" + (ref ? "?ref=" + encodeURIComponent(ref) : ""));
+      this.renderReadiness(box, out.readiness);
+    } catch (e) { box.textContent = e.message || String(e); }
+  },
   async get(url) {
     const r = await fetch(url, { credentials: "same-origin", headers: this.headers() });
     if (r.status === 401) { this.setToken(""); location.href = "/login"; throw new Error("未登录"); }

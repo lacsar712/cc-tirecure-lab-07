@@ -33,6 +33,14 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     if data.get("status") in (None, ""):
         raise ValueError("status不能为空")
     data["sign_grade"] = float(data["sign_grade"])
+    # 签发候审窗门闩：读均匀过关集合 + 正式动平衡台账；未过均匀冒充可签读轨同拒
+    from services import balances_svc, unifys_svc
+    from services.rules import cert_sign_blockers
+    uni = unifys_svc.latest_for_batch(str(data["batch_no"]))
+    bals = balances_svc.official_set_for_batch(str(data["batch_no"]))
+    blockers = cert_sign_blockers(uni, bals)
+    if blockers:
+        raise ValueError("；".join(blockers))
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
     data["actor"] = actor or data.get("actor") or "system"
@@ -61,6 +69,15 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
+    # 翻入签发档前重过门闩：防止先草稿后翻签绕过候审窗
+    from services.rules import CERT_SIGNED_STATUSES, cert_sign_blockers
+    if status in CERT_SIGNED_STATUSES:
+        from services import balances_svc, unifys_svc
+        uni = unifys_svc.latest_for_batch(str(old.get("batch_no")))
+        bals = balances_svc.official_set_for_batch(str(old.get("batch_no")))
+        blockers = cert_sign_blockers(uni, bals)
+        if blockers:
+            raise ValueError("；".join(blockers))
     with connect() as conn:
         conn.execute(
             "UPDATE cure_cert SET status=?, updated_at=? WHERE id=?",
